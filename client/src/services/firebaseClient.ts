@@ -12,13 +12,15 @@ import {
 } from 'firebase/firestore';
 import type { ChatMessage, CinemaThemeId, ParticipantState, RoomSnapshot } from '@shared/index';
 
+// Public Firebase Web SDK config (safe in client bundles; protected by Auth & deployed firestore.rules).
+// Override any field via VITE_FIREBASE_* environment variables in Vercel or client/.env.
 const firebaseConfig = {
-  apiKey: (import.meta.env.VITE_FIREBASE_API_KEY || '').trim(),
-  authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
-  projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim(),
-  storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
-  messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
-  appId: (import.meta.env.VITE_FIREBASE_APP_ID || '').trim(),
+  apiKey: (import.meta.env.VITE_FIREBASE_API_KEY || 'AIzaSyByRDBEslefN8FAudD5Ox1TLE5LCJj3OHs').trim(),
+  authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || 'cinora-fa8d1.firebaseapp.com').trim(),
+  projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID || 'cinora-fa8d1').trim(),
+  storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || 'cinora-fa8d1.firebasestorage.app').trim(),
+  messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '384023977635').trim(),
+  appId: (import.meta.env.VITE_FIREBASE_APP_ID || '1:384023977635:web:ce6ef506df370b7a7f2916').trim(),
 };
 
 export const isFirebaseConfigured = Boolean(
