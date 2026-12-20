@@ -1,9 +1,12 @@
 import React, { useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { AuthProvider } from './contexts/AuthContext';
 import { PreferencesProvider, usePreferences } from './contexts/PreferencesContext';
 import { CustomCursor } from './components/CustomCursor';
 import { Footer } from './components/Footer';
 import { Navbar } from './components/Navbar';
+import { RequireAuth } from './components/RequireAuth';
+import { AuthPage } from './pages/AuthPage';
 import { HomePage } from './pages/HomePage';
 import { CreateRoomPage } from './pages/CreateRoomPage';
 import { JoinRoomPage } from './pages/JoinRoomPage';
@@ -16,7 +19,6 @@ import { PrivacyPage } from './pages/PrivacyPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 
-// Detect hard reload / direct fresh load inside a room or waiting lounge
 function isInRoomPath(pathname: string): boolean {
   return pathname.startsWith('/room/') || pathname.startsWith('/lounge/');
 }
@@ -41,7 +43,6 @@ const AppShell: React.FC = () => {
   const inCinema = location.pathname.startsWith('/room/');
 
   // Synchronously wipe previous room session on browser refresh or direct /room or /lounge load
-  // so nothing from the old room persists and user always starts fresh at Home (/).
   const [shouldResetToHome] = React.useState(() => {
     const reloaded = isPageReload();
     const enteredRoomDirectly = isInRoomPath(window.location.pathname);
@@ -64,17 +65,16 @@ const AppShell: React.FC = () => {
         navigate('/', { replace: true });
       }
     }
-    // Run only once on initial mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  if (shouldResetToHome && isInRoomPath(location.pathname)) {
-    return <Navigate to="/" replace />;
-  }
 
   useEffect(() => {
     window.scrollTo(0, 0);
   }, [location.pathname]);
+
+  if (shouldResetToHome && isInRoomPath(location.pathname)) {
+    return <Navigate to="/" replace />;
+  }
 
   return (
     <div className="relative min-h-screen bg-[#07070b] text-zinc-100 flex flex-col">
@@ -84,11 +84,49 @@ const AppShell: React.FC = () => {
       <div className="flex-1">
         <Routes>
           <Route path="/" element={<HomePage />} />
-          <Route path="/create" element={<CreateRoomPage />} />
-          <Route path="/join" element={<JoinRoomPage />} />
-          <Route path="/join/:code" element={<JoinRoomPage />} />
-          <Route path="/lounge/:code" element={<WaitingLoungePage />} />
-          <Route path="/room/:code" element={<VirtualCinemaPage />} />
+          <Route path="/auth" element={<AuthPage />} />
+          <Route path="/login" element={<Navigate to="/auth" replace />} />
+          <Route path="/signup" element={<Navigate to="/auth?mode=signup" replace />} />
+          <Route
+            path="/create"
+            element={
+              <RequireAuth>
+                <CreateRoomPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/join"
+            element={
+              <RequireAuth>
+                <JoinRoomPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/join/:code"
+            element={
+              <RequireAuth>
+                <JoinRoomPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/lounge/:code"
+            element={
+              <RequireAuth>
+                <WaitingLoungePage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/room/:code"
+            element={
+              <RequireAuth>
+                <VirtualCinemaPage />
+              </RequireAuth>
+            }
+          />
           <Route path="/themes" element={<ThemesPage />} />
           <Route path="/about" element={<AboutPage />} />
           <Route path="/faq" element={<FaqPage />} />
@@ -105,11 +143,13 @@ const AppShell: React.FC = () => {
 
 export function App() {
   return (
-    <PreferencesProvider>
-      <BrowserRouter>
-        <AppShell />
-      </BrowserRouter>
-    </PreferencesProvider>
+    <AuthProvider>
+      <PreferencesProvider>
+        <BrowserRouter>
+          <AppShell />
+        </BrowserRouter>
+      </PreferencesProvider>
+    </AuthProvider>
   );
 }
 

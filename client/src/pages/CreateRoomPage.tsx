@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { ArrowRight, Check, Copy, Loader2, Sparkles } from 'lucide-react';
 import { AVATAR_OPTIONS, CINEMA_THEMES, type CinemaThemeId, type CreateRoomResponse } from '@shared/index';
+import { useAuth } from '../contexts/AuthContext';
 import { usePreferences } from '../contexts/PreferencesContext';
 import { api } from '../services/api';
 import { saveRoomSession } from '../utils/storage';
@@ -14,12 +15,13 @@ const CinemaBackdrop = lazy(() => import('../three/CinemaBackdrop'));
 export const CreateRoomPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const { user } = useAuth();
   const { prefs, updatePrefs, playSound, refreshLastRoom } = usePreferences();
 
   const initialTheme = (searchParams.get('theme') as CinemaThemeId) || prefs.preferredTheme || 'classic';
   const validInitial = CINEMA_THEMES.some((t) => t.id === initialTheme) ? initialTheme : 'classic';
 
-  const [displayName, setDisplayName] = useState(prefs.displayName || '');
+  const [displayName, setDisplayName] = useState(user?.name || prefs.displayName || '');
   const [avatarId, setAvatarId] = useState(prefs.avatarId || 'violet');
   const [title, setTitle] = useState('Friday Night Screening');
   const [theme, setTheme] = useState<CinemaThemeId>(validInitial);

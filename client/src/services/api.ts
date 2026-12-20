@@ -41,10 +41,18 @@ export function resolveMediaUrl(pathOrUrl: string | null | undefined): string {
 }
 
 async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+  let authHeader: Record<string, string> = {};
+  try {
+    const token = localStorage.getItem('cinora_auth_token_v1');
+    if (token) authHeader = { Authorization: `Bearer ${token}` };
+  } catch {
+    // ignore
+  }
   const res = await fetch(`${API_BASE}${url}`, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeader,
       ...(options.headers || {}),
     },
   });

@@ -6,6 +6,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
 import type { Server as SocketIOServer } from 'socket.io';
 import { config } from '../config.js';
+import { authService } from '../services/authService.js';
 import { ALLOWED_THEMES, roomService } from '../services/roomService.js';
 import {
   isValidUploadFilename,
@@ -14,6 +15,25 @@ import {
   srtToVtt,
 } from '../utils/sanitize.js';
 import { roomCreateLimiter, uploadLimiter } from '../middleware/rateLimit.js';
+
+const signupSchema = z.object({
+  name: z.string().min(1).max(32),
+  email: z.string().email().max(120),
+  password: z.string().min(6).max(128),
+});
+
+const signinSchema = z.object({
+  email: z.string().email().max(120),
+  password: z.string().min(1).max(128),
+});
+
+function getAuthToken(req: Request): string {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
 
 const createRoomSchema = z.object({
   displayName: z.string().min(1).max(32),
@@ -128,7 +148,55 @@ export function createApiRouter(io: SocketIOServer) {
     });
   });
 
+  // ─── Guest/Email Auth Endpoints (Local SQLite mode) ────────────
+  router.post('/auth/signup', roomCreateLimiter, (req: Request, res: Response) => {
+    const parsed = signupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid name, email, and password (6+ characters).' });
+      return;
+    }
+    const result = authService.signup(parsed.data);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ user: result.user, token: result.token });
+  });
+
+  router.post('/auth/signin', roomCreateLimiter, (req: Request, res: Response) => {
+    const parsed = signinSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid email and password.' });
+      return;
+    }
+    const result = authService.signin(parsed.data);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ user: result.user, token: result.token });
+  });
+
+  router.get('/auth/me', (req: Request, res: Response) => {
+    const user = authService.getUserByToken(getAuthToken(req));
+    if (!user) {
+      res.status(401).json({ error: 'Not signed in.' });
+      return;
+    }
+    res.json({ user });
+  });
+
+  router.post('/auth/signout', (req: Request, res: Response) => {
+    authService.signout(getAuthToken(req));
+    res.json({ ok: true });
+  });
+
   router.post('/rooms', roomCreateLimiter, (req: Request, res: Response) => {
+    const authUser = authService.getUserByToken(getAuthToken(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Please sign in to create a cinema room.' });
+      return;
+    }
     const parsed = createRoomSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid room details.', details: parsed.error.flatten() });
@@ -174,6 +242,11 @@ export function createApiRouter(io: SocketIOServer) {
   });
 
   router.post('/rooms/:code/join', roomCreateLimiter, (req: Request, res: Response) => {
+    const authUser = authService.getUserByToken(getAuthToken(req));
+    if (!authUser) {
+      res.status(401).json({ error: 'Please sign in before joining a cinema room.' });
+      return;
+    }
     const code = String(req.params.code || '');
     const parsed = joinRoomSchema.safeParse(req.body);
     if (!parsed.success) {

@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Menu, Play, Settings, X } from 'lucide-react';
+import { LogOut, Menu, Play, Settings, User, X } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
 import { usePreferences } from '../contexts/PreferencesContext';
 import { CinoraLogo } from './CinoraLogo';
 
 export const Navbar: React.FC = () => {
   const location = useLocation();
+  const { user, signOut } = useAuth();
   const { lastRoom, playSound } = usePreferences();
   const [scrolled, setScrolled] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -73,33 +75,56 @@ export const Navbar: React.FC = () => {
           </nav>
 
           {/* Right actions */}
-          <div className="hidden md:flex items-center gap-2.5">
-            {lastRoom && (
+          <div className="hidden md:flex items-center gap-2">
+            {user && lastRoom && (
               <Link
                 to={`/room/${lastRoom.roomCode}`}
                 onClick={() => playSound('click')}
-                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors"
                 title={`Rejoin ${lastRoom.title}`}
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                Rejoin {lastRoom.roomCode}
+                {lastRoom.roomCode}
               </Link>
             )}
             <Link
               to="/join"
               onClick={() => playSound('click')}
-              className="rounded-full px-4 py-2 text-sm font-medium text-zinc-200 hover:text-white transition-colors"
+              className="rounded-full px-3.5 py-2 text-sm font-medium text-zinc-200 hover:text-white transition-colors"
             >
               Join
             </Link>
             <Link
               to="/create"
               onClick={() => playSound('click')}
-              className="btn-primary !px-5 !py-2 text-sm"
+              className="btn-primary !px-4 !py-2 text-sm"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
               Create Room
             </Link>
+            {user ? (
+              <button
+                type="button"
+                onClick={() => {
+                  playSound('click');
+                  void signOut();
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/10 transition-colors"
+                title={`Signed in as ${user.email} — click to sign out`}
+              >
+                <User className="h-3.5 w-3.5 text-violet-300" />
+                <span className="max-w-[90px] truncate">{user.name}</span>
+                <LogOut className="h-3 w-3 text-zinc-400" />
+              </button>
+            ) : (
+              <Link
+                to="/auth"
+                onClick={() => playSound('click')}
+                className="rounded-full border border-white/15 bg-white/[0.04] px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-white/10 transition-colors"
+              >
+                Sign In
+              </Link>
+            )}
           </div>
 
           {/* Mobile menu button */}
@@ -156,6 +181,24 @@ export const Navbar: React.FC = () => {
                     Create
                   </Link>
                 </div>
+                {user ? (
+                  <button
+                    type="button"
+                    onClick={() => void signOut()}
+                    className="mt-2 flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] py-2 text-xs font-medium text-zinc-200"
+                  >
+                    <LogOut className="h-3.5 w-3.5 text-rose-300" />
+                    Sign Out ({user.name})
+                  </button>
+                ) : (
+                  <Link
+                    to="/auth"
+                    className="mt-2 flex items-center justify-center gap-2 rounded-xl border border-violet-400/30 bg-violet-500/10 py-2 text-xs font-medium text-violet-200"
+                  >
+                    <User className="h-3.5 w-3.5" />
+                    Sign In / Sign Up
+                  </Link>
+                )}
                 <Link
                   to="/settings"
                   className="mt-2 flex items-center justify-center gap-1.5 text-xs text-zinc-400 py-1.5"

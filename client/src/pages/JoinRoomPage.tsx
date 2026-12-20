@@ -7,6 +7,7 @@ import {
   getThemeMeta,
   type RoomValidationResponse,
 } from '@shared/index';
+import { useAuth } from '../contexts/AuthContext';
 import { usePreferences } from '../contexts/PreferencesContext';
 import { api } from '../services/api';
 import { getRoomSession, saveRoomSession } from '../utils/storage';
@@ -15,10 +16,11 @@ import { AvatarBadge } from '../components/AvatarBadge';
 export const JoinRoomPage: React.FC = () => {
   const { code: urlCode } = useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
   const { prefs, updatePrefs, playSound, refreshLastRoom } = usePreferences();
 
   const [code, setCode] = useState((urlCode || '').toUpperCase().replace(/[^A-Z0-9]/g, ''));
-  const [displayName, setDisplayName] = useState(prefs.displayName || '');
+  const [displayName, setDisplayName] = useState(user?.name || prefs.displayName || '');
   const [avatarId, setAvatarId] = useState(prefs.avatarId || 'azure');
   const [validation, setValidation] = useState<RoomValidationResponse | null>(null);
   const [checking, setChecking] = useState(false);
