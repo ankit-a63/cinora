@@ -168,7 +168,9 @@ export const AuthPage: React.FC = () => {
             </h1>
             <p className="mt-1.5 text-xs sm:text-sm text-zinc-400">
               {isRedirectedForRoom
-                ? 'Sign in first to create or enter a private cinema room.'
+                ? mode === 'signin'
+                  ? 'Sign in first to create or enter a private cinema room.'
+                  : 'Create your free account to host or join a private room.'
                 : mode === 'signin'
                 ? 'Step back into your private 3D auditorium.'
                 : 'Just your name, email, and password — takes 10 seconds.'}
@@ -232,7 +234,7 @@ export const AuthPage: React.FC = () => {
                         value={name}
                         onChange={(e) => setName(e.target.value)}
                         placeholder="Ankit Singh"
-                        className="cinema-input pl-10"
+                        className="cinema-input pl-11 pr-4"
                       />
                     </div>
                   </div>
@@ -252,7 +254,7 @@ export const AuthPage: React.FC = () => {
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder="you@example.com"
-                      className="cinema-input pl-10"
+                      className="cinema-input pl-11 pr-4"
                     />
                   </div>
                 </div>
@@ -272,7 +274,7 @@ export const AuthPage: React.FC = () => {
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder={mode === 'signup' ? 'Min 6 characters' : '••••••••'}
-                      className="cinema-input pl-10 pr-10"
+                      className="cinema-input pl-11 pr-11"
                     />
                     <button
                       type="button"
