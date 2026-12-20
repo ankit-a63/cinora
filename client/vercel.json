@@ -1,8 +1,23 @@
 {
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/((?!og-preview\\.jpg|favicon\\.svg|assets/).*)",
       "destination": "/index.html"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/og-preview.jpg",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=86400"
+        },
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        }
+      ]
     }
   ]
 }
