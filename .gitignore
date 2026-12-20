@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+.env.*.local
+server/uploads/*
+!server/uploads/.gitkeep
+server/data/*.db
+server/data/*.db-wal
+server/data/*.db-shm
+!server/data/.gitkeep
+*.log
+.DS_Store
+Thumbs.db
+coverage/
+.vite/
