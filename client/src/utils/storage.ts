@@ -114,6 +114,15 @@ export function getLastRoomSession(): StoredRoomSession | null {
   }
 }
 
+export function clearAllRoomSessions(): void {
+  try {
+    localStorage.removeItem(SESSIONS_KEY);
+    localStorage.removeItem(LAST_ROOM_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
 export function clearAllLocalData(): void {
   try {
     localStorage.removeItem(PREFS_KEY);

@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import {
   clearAllLocalData,
+  clearAllRoomSessions,
   getLastRoomSession,
   loadPreferences,
   savePreferences,
@@ -15,6 +16,7 @@ interface PreferencesContextValue {
   playSound: (type: 'click' | 'join' | 'ready' | 'reaction' | 'countdown' | 'enter' | 'message') => void;
   lastRoom: StoredRoomSession | null;
   refreshLastRoom: () => void;
+  clearRooms: () => void;
   resetAllData: () => void;
 }
 
@@ -50,6 +52,11 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setLastRoom(getLastRoomSession());
   }, []);
 
+  const clearRooms = useCallback(() => {
+    clearAllRoomSessions();
+    setLastRoom(null);
+  }, []);
+
   const resetAllData = useCallback(() => {
     clearAllLocalData();
     setPrefs(loadPreferences());
@@ -59,7 +66,7 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   return (
     <PreferencesContext.Provider
-      value={{ prefs, updatePrefs, playSound, lastRoom, refreshLastRoom, resetAllData }}
+      value={{ prefs, updatePrefs, playSound, lastRoom, refreshLastRoom, clearRooms, resetAllData }}
     >
       {children}
     </PreferencesContext.Provider>
