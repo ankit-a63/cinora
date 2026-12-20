@@ -1,3 +1,11 @@
+import {
+  addDoc,
+  collection,
+  doc,
+  getDoc,
+  runTransaction,
+  setDoc,
+} from 'firebase/firestore';
 import type {
   ChatMessage,
   CinemaThemeId,
@@ -8,6 +16,13 @@ import type {
   RoomSnapshot,
   RoomValidationResponse,
 } from '@shared/index';
+import {
+  fetchFirebaseMessages,
+  fetchFirebaseRoomSnapshot,
+  getFirebaseAuth,
+  getFirebaseDb,
+  isFirebaseConfigured,
+} from './firebaseClient';
 import {
   fetchSupabaseMessages,
   fetchSupabaseRoomSnapshot,
@@ -71,6 +86,9 @@ async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T
 
 export const api = {
   async health() {
+    if (isFirebaseConfigured) {
+      return { status: 'ok', service: 'CINORA Cloud (Firebase)', turnConfigured: false, maxUploadMb: 0 };
+    }
     if (isSupabaseConfigured) {
       return { status: 'ok', service: 'CINORA Cloud (Supabase)', turnConfigured: false, maxUploadMb: 50 };
     }
@@ -78,8 +96,7 @@ export const api = {
   },
 
   async fetchIceServers(): Promise<IceServerConfig> {
-    if (isSupabaseConfigured) {
-      // On serverless Vercel + Supabase, use public STUN servers (no secrets in frontend!)
+    if (isFirebaseConfigured || isSupabaseConfigured) {
       return DEFAULT_STUN_ICE;
     }
     return requestJson<IceServerConfig>('/api/ice-servers');
@@ -92,6 +109,85 @@ export const api = {
     title: string;
     theme: CinemaThemeId;
   }): Promise<CreateRoomResponse> {
+    // 1. Firebase Firestore mode
+    if (isFirebaseConfigured) {
+      const user = getFirebaseAuth().currentUser;
+      if (!user) throw new Error('Please sign in to create a cinema room.');
+      const db = getFirebaseDb();
+
+      let code = generateRoomCode(6);
+      for (let i = 0; i < 6; i++) {
+        const check = await getDoc(doc(db, 'rooms', code)).catch(() => null);
+        if (!check || !check.exists()) break;
+        code = generateRoomCode(6);
+      }
+
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const expiresAt = new Date(nowMs + 12 * 3600_000).toISOString();
+      const cleanName = (payload.displayName || user.displayName || 'Host').trim().slice(0, 32);
+      const cleanTitle = (payload.title || 'Private Screening').trim().slice(0, 60);
+
+      await setDoc(doc(db, 'rooms', code), {
+        code,
+        title: cleanTitle,
+        theme: payload.theme,
+        status: 'waiting',
+        hostUid: user.uid,
+        participantIds: [user.uid],
+        maxParticipants: 2,
+        sourceType: 'none',
+        mediaUrl: null,
+        mediaName: null,
+        mediaMime: null,
+        mediaSize: null,
+        subtitleUrl: null,
+        youtubeId: null,
+        isPlaying: false,
+        playbackTime: 0,
+        playbackRate: 1,
+        lastStateAt: nowMs,
+        seq: 0,
+        movieStartedAt: null,
+        createdAt: nowIso,
+        expiresAt,
+        updatedAt: nowIso,
+      });
+
+      await setDoc(doc(db, 'rooms', code, 'participants', user.uid), {
+        displayName: cleanName,
+        avatarId: payload.avatarId || 'violet',
+        accentColor: payload.accentColor || '#8b5cf6',
+        isHost: true,
+        isReady: false,
+        isOnline: true,
+        cameraOn: false,
+        micOn: false,
+        joinedAt: nowIso,
+        lastSeenAt: nowIso,
+      });
+
+      await addDoc(collection(db, 'rooms', code, 'messages'), {
+        roomCode: code,
+        participantId: null,
+        displayName: 'CINORA',
+        avatarId: payload.avatarId || 'violet',
+        content: `${cleanName} opened the screening room.`,
+        kind: 'system',
+        createdAt: nowIso,
+      });
+
+      const room = await fetchFirebaseRoomSnapshot(code);
+      if (!room) throw new Error('Room created but could not be loaded.');
+      const participant = room.participants.find((p) => p.id === user.uid) || room.participants[0];
+      return {
+        room,
+        participant,
+        sessionToken: user.uid,
+      };
+    }
+
+    // 2. Supabase mode
     if (isSupabaseConfigured) {
       const sb = getSupabase();
       let code = generateRoomCode(6);
@@ -168,6 +264,36 @@ export const api = {
 
   async validateRoom(code: string, sessionToken?: string | null): Promise<RoomValidationResponse> {
     const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+    if (isFirebaseConfigured) {
+      const user = getFirebaseAuth().currentUser;
+      const db = getFirebaseDb();
+      const snap = await getDoc(doc(db, 'rooms', normalized));
+      if (!snap.exists()) {
+        return { exists: false, code: normalized, reason: 'Room not found. Double-check the code.' };
+      }
+      const r = snap.data();
+      if (r.status === 'closed' || (r.expiresAt && new Date(r.expiresAt).getTime() <= Date.now())) {
+        return { exists: false, code: normalized, reason: 'This room has expired or closed.' };
+      }
+      const ids: string[] = Array.isArray(r.participantIds) ? r.participantIds : [];
+      const canRejoin = Boolean(user && ids.includes(user.uid));
+      const isFull = ids.length >= 2 && !canRejoin;
+      return {
+        exists: true,
+        code: normalized,
+        title: r.title,
+        theme: r.theme as CinemaThemeId,
+        status: r.status,
+        participantCount: ids.length,
+        maxParticipants: 2,
+        isFull,
+        canRejoin,
+        expiresAt: r.expiresAt,
+        reason: isFull ? 'This private room is full (2/2 seats occupied).' : undefined,
+      };
+    }
+
     if (isSupabaseConfigured) {
       const sb = getSupabase();
       const { data: room } = await sb
@@ -219,6 +345,81 @@ export const api = {
     }
   ): Promise<JoinRoomResponse & { rejoined?: boolean }> {
     const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+    if (isFirebaseConfigured) {
+      const user = getFirebaseAuth().currentUser;
+      if (!user) throw new Error('Please sign in before joining a cinema room.');
+      const db = getFirebaseDb();
+      const roomRef = doc(db, 'rooms', normalized);
+      const pRef = doc(db, 'rooms', normalized, 'participants', user.uid);
+      const cleanName = (payload.displayName || user.displayName || 'Guest').trim().slice(0, 32);
+      const nowIso = new Date().toISOString();
+
+      let rejoined = false;
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) {
+          throw new Error('Room not found or has expired.');
+        }
+        const r = snap.data();
+        if (r.status === 'closed' || (r.expiresAt && new Date(r.expiresAt).getTime() <= Date.now())) {
+          throw new Error('This screening room has expired.');
+        }
+        const ids: string[] = Array.isArray(r.participantIds) ? [...r.participantIds] : [];
+        if (ids.includes(user.uid)) {
+          rejoined = true;
+          tx.set(
+            pRef,
+            {
+              displayName: cleanName,
+              avatarId: payload.avatarId || 'azure',
+              accentColor: payload.accentColor || '#38bdf8',
+              isOnline: true,
+              lastSeenAt: nowIso,
+            },
+            { merge: true }
+          );
+          return;
+        }
+        if (ids.length >= 2) {
+          const err = new Error('This private cinema room is already full (maximum 2 participants).') as Error & { code?: string };
+          err.code = 'ROOM_FULL';
+          throw err;
+        }
+        ids.push(user.uid);
+        tx.update(roomRef, { participantIds: ids, updatedAt: nowIso });
+        tx.set(pRef, {
+          displayName: cleanName,
+          avatarId: payload.avatarId || 'azure',
+          accentColor: payload.accentColor || '#38bdf8',
+          isHost: false,
+          isReady: false,
+          isOnline: true,
+          cameraOn: false,
+          micOn: false,
+          joinedAt: nowIso,
+          lastSeenAt: nowIso,
+        });
+      });
+
+      if (!rejoined) {
+        await addDoc(collection(db, 'rooms', normalized, 'messages'), {
+          roomCode: normalized,
+          participantId: null,
+          displayName: 'CINORA',
+          avatarId: payload.avatarId || 'azure',
+          content: `${cleanName} joined the room.`,
+          kind: 'system',
+          createdAt: nowIso,
+        });
+      }
+
+      const room = await fetchFirebaseRoomSnapshot(normalized);
+      if (!room) throw new Error('Room could not be loaded.');
+      const participant = room.participants.find((p) => p.id === user.uid) || room.participants[0];
+      return { room, participant, sessionToken: user.uid, rejoined };
+    }
+
     if (isSupabaseConfigured) {
       const sb = getSupabase();
       const { data, error } = await sb.rpc('cinora_join_room', {
@@ -259,6 +460,16 @@ export const api = {
     sessionToken: string
   ): Promise<{ room: RoomSnapshot; messages: ChatMessage[]; participantId: string }> {
     const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+    if (isFirebaseConfigured) {
+      const user = getFirebaseAuth().currentUser;
+      if (!user) throw new Error('Please sign in first.');
+      const room = await fetchFirebaseRoomSnapshot(normalized);
+      if (!room) throw new Error('Room not found or expired.');
+      const messages = await fetchFirebaseMessages(normalized);
+      return { room, messages, participantId: user.uid };
+    }
+
     if (isSupabaseConfigured) {
       const sb = getSupabase();
       const { data: participant } = await sb
@@ -286,6 +497,12 @@ export const api = {
     onProgress: (percent: number) => void
   ): Promise<{ room: RoomSnapshot; media: MediaState }> {
     const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+    if (isFirebaseConfigured) {
+      throw new Error(
+        'Firebase free Spark plan does not include large video file storage without billing. Use "Mirror Screen" to watch any local movie directly from VLC or browser tab in HD with audio — 100% free with zero file size limit!'
+      );
+    }
 
     if (isSupabaseConfigured) {
       if (file.size > 50 * 1024 * 1024) {
@@ -365,6 +582,10 @@ export const api = {
     file: File
   ): Promise<{ room: RoomSnapshot; subtitleUrl: string }> {
     const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+    if (isFirebaseConfigured) {
+      throw new Error('Subtitle uploads require a backend or Supabase Storage. Use VLC subtitles while screen mirroring!');
+    }
 
     if (isSupabaseConfigured) {
       const sb = getSupabase();

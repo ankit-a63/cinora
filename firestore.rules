@@ -1,0 +1,470 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — CINORA Private Virtual Cinema
+// ===============================================================
+//
+// Authentication: Firebase Auth (Email/Password). All reads and writes
+// require request.auth != null.
+//
+// Collection: /rooms/{code}
+// Document ID: Uppercase alphanumeric room code (4-12 chars, ^[A-Z0-9]{4,12}$)
+// Fields (all 23 required; strict schema via hasOnly):
+//   - code: string (4-12 chars, matches doc ID, immutable)
+//   - title: string (1-60 chars)
+//   - theme: string enum ('classic' | 'luxury' | 'space' | 'cyberpunk' | 'romantic' | 'minimal')
+//   - status: string enum ('waiting' | 'countdown' | 'playing' | 'closed')
+//   - hostUid: string (1-128 chars, == request.auth.uid on create, immutable)
+//   - participantIds: list<string> (1-2 unique valid UIDs; hostUid always included)
+//   - maxParticipants: int (always 2, immutable)
+//   - sourceType: string enum ('none' | 'upload' | 'youtube')
+//   - mediaUrl: string (http/https URL, <= 2048 chars) | null
+//   - mediaName: string (<= 255 chars) | null
+//   - mediaMime: string (<= 128 chars) | null
+//   - mediaSize: number (0..5368709120) | null
+//   - subtitleUrl: string (http/https URL, <= 2048 chars) | null
+//   - youtubeId: string (11-char YouTube ID) | null
+//   - isPlaying: bool
+//   - playbackTime: number (0..604800 seconds)
+//   - playbackRate: number (0.25..4.0)
+//   - lastStateAt: number (0..9999999999999 epoch ms)
+//   - seq: int (>= 0)
+//   - movieStartedAt: ISO 8601 date string (<= 40 chars) | null
+//   - createdAt: ISO 8601 date string (<= 40 chars, immutable)
+//   - expiresAt: ISO 8601 date string (<= 40 chars)
+//   - updatedAt: ISO 8601 date string (<= 40 chars)
+//
+// Subcollection: /rooms/{code}/participants/{uid}
+// Document ID: Participant Firebase Auth UID (must equal request.auth.uid on write)
+// Fields (all 10 required; strict schema via hasOnly):
+//   - displayName: string (1-32 chars)
+//   - avatarId: string (1-32 chars, ^[a-zA-Z0-9_-]+$)
+//   - accentColor: string (hex color, ^#[0-9a-fA-F]{3,8}$)
+//   - isHost: bool (must match uid == parent room hostUid on create, immutable)
+//   - isReady: bool
+//   - isOnline: bool
+//   - cameraOn: bool
+//   - micOn: bool
+//   - joinedAt: ISO 8601 date string (<= 40 chars, immutable)
+//   - lastSeenAt: ISO 8601 date string (<= 40 chars)
+//
+// Subcollection: /rooms/{code}/messages/{msgId}
+// Document ID: Auto-generated or client-specified message ID
+// Fields (all 7 required; strict schema via hasOnly):
+//   - roomCode: string (must match parent {code})
+//   - participantId: string (== request.auth.uid) | null (null only allowed for kind == 'system')
+//   - displayName: string (1-32 chars)
+//   - avatarId: string (1-32 chars, ^[a-zA-Z0-9_-]+$)
+//   - content: string (1-600 chars)
+//   - kind: string enum ('chat' | 'system' | 'reaction')
+//   - createdAt: ISO 8601 date string (<= 40 chars)
+//
+// Subcollection: /rooms/{code}/events/{eventId}
+// Document ID: Auto-generated ephemeral signaling/sync event ID
+// Fields (all 4 required; strict schema via hasOnly):
+//   - type: string (1-48 chars, ^[a-zA-Z0-9:_-]+$)
+//   - senderUid: string (1-128 chars, == request.auth.uid on create)
+//   - payload: map (max 32 keys; optional sdp string <= 65536 chars)
+//   - createdAt: number (0..9999999999999 epoch ms)
+//
+// Note: No PII (emails, phone numbers, passwords) is stored in any of these
+// collections. Room listing is disabled to prevent room-code enumeration.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from a signed-in Firebase Auth user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the signed-in user owns the resource by path userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify uid field matches caller on create (when present)
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field cannot be modified on update (when present)
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Ensure specified fields did not change on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate required non-empty string with length bounds
+    function isValidString(val, minLen, maxLen) {
+      return val is string &&
+        val.size() >= minLen &&
+        val.size() <= maxLen;
+    }
+
+    // Validate nullable string with max length
+    function isValidNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    // Validate HTTP/HTTPS URL (blocks javascript:, data:, vbscript: schemes)
+    function isValidUrl(url, maxLen) {
+      return url is string &&
+        url.size() > 0 &&
+        url.size() <= maxLen &&
+        (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    // Validate nullable HTTP/HTTPS URL
+    function isValidNullableUrl(val, maxLen) {
+      return val == null || isValidUrl(val, maxLen);
+    }
+
+    // Validate ISO 8601 date string format (format check only; prefer Firestore timestamp where possible)
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() <= 40 &&
+        dateStr.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})?$');
+    }
+
+    // Validate nullable ISO 8601 date string
+    function isValidNullableDateString(val) {
+      return val == null || isValidDateString(val);
+    }
+
+    // Validate bounded nullable number
+    function isValidNullableNumber(val, minVal, maxVal) {
+      return val == null || (val is number && val >= minVal && val <= maxVal);
+    }
+
+    // Validate Firebase Auth UID string shape
+    function isValidUid(uid) {
+      return uid is string && uid.size() >= 1 && uid.size() <= 128;
+    }
+
+    // Validate room code format (4-12 uppercase alphanumeric characters)
+    function isValidRoomCode(code) {
+      return code is string &&
+        code.size() >= 4 &&
+        code.size() <= 12 &&
+        code.matches('^[A-Z0-9]{4,12}$');
+    }
+
+    // Validate avatar identifier
+    function isValidAvatarId(avatarId) {
+      return isValidString(avatarId, 1, 32) &&
+        avatarId.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    // Validate CSS hex color (#RGB to #RRGGBBAA)
+    function isValidHexColor(color) {
+      return isValidString(color, 4, 9) &&
+        color.matches('^#[0-9a-fA-F]{3,8}$');
+    }
+
+    // Validate YouTube 11-char video ID or null
+    function isValidNullableYoutubeId(val) {
+      return val == null || (val is string && val.matches('^[a-zA-Z0-9_-]{11}$'));
+    }
+
+    // Deep inspection of participantIds list (size 1..2, valid unique UIDs)
+    function isValidParticipantIds(ids) {
+      return ids is list &&
+        ids.size() >= 1 &&
+        ids.size() <= 2 &&
+        isValidUid(ids[0]) &&
+        (ids.size() == 1 || (isValidUid(ids[1]) && ids[1] != ids[0]));
+    }
+
+    // Check caller membership in parent room (committed state)
+    function isRoomParticipant(code) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/rooms/$(code)) &&
+        request.auth.uid in get(/databases/$(database)/documents/rooms/$(code)).data.participantIds;
+    }
+
+    // Check caller membership in parent room (post-transaction/batch state)
+    function isRoomParticipantAfter(code) {
+      return isAuthenticated() &&
+        existsAfter(/databases/$(database)/documents/rooms/$(code)) &&
+        request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(code)).data.participantIds;
+    }
+
+    // Ensure hostUid always stays in participantIds and participants cannot add arbitrary 3rd parties
+    function isValidParticipantListChange(oldIds, newIds, hostUid) {
+      return newIds == oldIds ||
+        (newIds.size() == 1 && newIds[0] == hostUid);
+    }
+
+    // ===============================================================
+    // Domain Validators (called in both create and update rules)
+    // ===============================================================
+
+    function isValidRoom(data, roomCode) {
+      let allowedKeys = [
+        'code',
+        'title',
+        'theme',
+        'status',
+        'hostUid',
+        'participantIds',
+        'maxParticipants',
+        'sourceType',
+        'mediaUrl',
+        'mediaName',
+        'mediaMime',
+        'mediaSize',
+        'subtitleUrl',
+        'youtubeId',
+        'isPlaying',
+        'playbackTime',
+        'playbackRate',
+        'lastStateAt',
+        'seq',
+        'movieStartedAt',
+        'createdAt',
+        'expiresAt',
+        'updatedAt'
+      ];
+      let validThemes = ['classic', 'luxury', 'space', 'cyberpunk', 'romantic', 'minimal'];
+      let validStatuses = ['waiting', 'countdown', 'playing', 'closed'];
+      let validSources = ['none', 'upload', 'youtube'];
+
+      return data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys) &&
+        isValidRoomCode(roomCode) &&
+        data.code == roomCode &&
+        isValidString(data.title, 1, 60) &&
+        data.theme in validThemes &&
+        data.status in validStatuses &&
+        isValidUid(data.hostUid) &&
+        isValidParticipantIds(data.participantIds) &&
+        data.hostUid in data.participantIds &&
+        data.maxParticipants is int &&
+        data.maxParticipants == 2 &&
+        data.sourceType in validSources &&
+        isValidNullableUrl(data.mediaUrl, 2048) &&
+        isValidNullableString(data.mediaName, 255) &&
+        isValidNullableString(data.mediaMime, 128) &&
+        isValidNullableNumber(data.mediaSize, 0, 5368709120) &&
+        isValidNullableUrl(data.subtitleUrl, 2048) &&
+        isValidNullableYoutubeId(data.youtubeId) &&
+        data.isPlaying is bool &&
+        data.playbackTime is number &&
+        data.playbackTime >= 0 &&
+        data.playbackTime <= 604800 &&
+        data.playbackRate is number &&
+        data.playbackRate >= 0.25 &&
+        data.playbackRate <= 4.0 &&
+        data.lastStateAt is number &&
+        data.lastStateAt >= 0 &&
+        data.lastStateAt <= 9999999999999 &&
+        data.seq is int &&
+        data.seq >= 0 &&
+        isValidNullableDateString(data.movieStartedAt) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.expiresAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidParticipant(data) {
+      let allowedKeys = [
+        'displayName',
+        'avatarId',
+        'accentColor',
+        'isHost',
+        'isReady',
+        'isOnline',
+        'cameraOn',
+        'micOn',
+        'joinedAt',
+        'lastSeenAt'
+      ];
+
+      return data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys) &&
+        isValidString(data.displayName, 1, 32) &&
+        isValidAvatarId(data.avatarId) &&
+        isValidHexColor(data.accentColor) &&
+        data.isHost is bool &&
+        data.isReady is bool &&
+        data.isOnline is bool &&
+        data.cameraOn is bool &&
+        data.micOn is bool &&
+        isValidDateString(data.joinedAt) &&
+        isValidDateString(data.lastSeenAt);
+    }
+
+    function isValidMessage(data, roomCode) {
+      let allowedKeys = [
+        'roomCode',
+        'participantId',
+        'displayName',
+        'avatarId',
+        'content',
+        'kind',
+        'createdAt'
+      ];
+      let validKinds = ['chat', 'system', 'reaction'];
+
+      return data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys) &&
+        data.roomCode == roomCode &&
+        isValidString(data.displayName, 1, 32) &&
+        isValidAvatarId(data.avatarId) &&
+        isValidString(data.content, 1, 600) &&
+        data.kind in validKinds &&
+        isValidDateString(data.createdAt) &&
+        (
+          (data.kind == 'system' &&
+            (data.participantId == null || data.participantId == request.auth.uid)) ||
+          (data.kind != 'system' &&
+            data.participantId == request.auth.uid)
+        );
+    }
+
+    function isValidEvent(data) {
+      let allowedKeys = ['type', 'senderUid', 'payload', 'createdAt'];
+
+      return data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys) &&
+        isValidString(data.type, 1, 48) &&
+        data.type.matches('^[a-zA-Z0-9:_-]+$') &&
+        isValidUid(data.senderUid) &&
+        data.payload is map &&
+        data.payload.size() <= 32 &&
+        (!('sdp' in data.payload) ||
+          (data.payload.sdp is string && data.payload.sdp.size() <= 65536)) &&
+        data.createdAt is number &&
+        data.createdAt >= 0 &&
+        data.createdAt <= 9999999999999;
+    }
+
+    // Check whether an update is a valid modification by an existing room participant
+    function isExistingParticipantRoomUpdate(roomCode) {
+      return isAuthenticated() &&
+        request.auth.uid in resource.data.participantIds &&
+        resource.data.status != 'closed' &&
+        areImmutableFieldsUnchanged(['code', 'hostUid', 'maxParticipants', 'createdAt']) &&
+        isValidParticipantListChange(
+          resource.data.participantIds,
+          request.resource.data.participantIds,
+          resource.data.hostUid
+        ) &&
+        isValidRoom(request.resource.data, roomCode);
+    }
+
+    // Check whether an update is a valid join by a second authenticated user
+    function isJoiningRoomUpdate(roomCode) {
+      return isAuthenticated() &&
+        !(request.auth.uid in resource.data.participantIds) &&
+        resource.data.status != 'closed' &&
+        resource.data.participantIds.size() < 2 &&
+        request.resource.data.participantIds.size() == resource.data.participantIds.size() + 1 &&
+        request.resource.data.participantIds.hasAll(resource.data.participantIds) &&
+        request.auth.uid in request.resource.data.participantIds &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantIds', 'updatedAt']) &&
+        isValidRoom(request.resource.data, roomCode);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /rooms/{code} {
+      // Signed-in users may fetch a specific room doc by code to validate before joining.
+      // Listing/enumerating rooms is strictly forbidden to protect room privacy.
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      // Creator becomes host and sole initial participant; room starts in 'waiting'.
+      allow create: if isAuthenticated() &&
+        isValidRoom(request.resource.data, code) &&
+        request.resource.data.hostUid == request.auth.uid &&
+        request.resource.data.participantIds.size() == 1 &&
+        request.auth.uid in request.resource.data.participantIds &&
+        request.resource.data.maxParticipants == 2 &&
+        request.resource.data.status == 'waiting';
+
+      // Either an existing participant updates room state/media/theme/participants,
+      // or a second signed-in user atomically appends strictly their own UID to join.
+      allow update: if isExistingParticipantRoomUpdate(code) ||
+        isJoiningRoomUpdate(code);
+
+      // Only the room host can delete the room document.
+      allow delete: if isAuthenticated() &&
+        resource.data.hostUid == request.auth.uid;
+
+      // -------------------------------------------------------------
+      // Subcollection: /rooms/{code}/participants/{uid}
+      // -------------------------------------------------------------
+      match /participants/{uid} {
+        allow read: if isRoomParticipant(code);
+
+        // Use getAfter() so atomic room create/join transactions can write the participant
+        // doc in the same commit that writes/updates parent participantIds.
+        allow create: if isOwner(uid) &&
+          isRoomParticipantAfter(code) &&
+          isValidParticipant(request.resource.data) &&
+          request.resource.data.isHost ==
+            (uid == getAfter(/databases/$(database)/documents/rooms/$(code)).data.hostUid);
+
+        allow update: if isOwner(uid) &&
+          isRoomParticipantAfter(code) &&
+          isValidParticipant(request.resource.data) &&
+          areImmutableFieldsUnchanged(['isHost', 'joinedAt']);
+
+        allow delete: if isOwner(uid) &&
+          isRoomParticipant(code);
+      }
+
+      // -------------------------------------------------------------
+      // Subcollection: /rooms/{code}/messages/{msgId}
+      // -------------------------------------------------------------
+      match /messages/{msgId} {
+        allow read: if isRoomParticipant(code);
+
+        // Allow getAfter() for initial system message written during atomic room create/join,
+        // and get() for normal chat or leave-room system messages in the same batch.
+        allow create: if (isRoomParticipantAfter(code) || isRoomParticipant(code)) &&
+          isValidMessage(request.resource.data, code);
+
+        // Messages are immutable to preserve chat integrity.
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------
+      // Subcollection: /rooms/{code}/events/{eventId}
+      // -------------------------------------------------------------
+      match /events/{eventId} {
+        allow read: if isRoomParticipant(code);
+
+        allow create: if isRoomParticipant(code) &&
+          isValidEvent(request.resource.data) &&
+          request.resource.data.senderUid == request.auth.uid;
+
+        // Ephemeral signaling events are append-and-delete only.
+        allow update: if false;
+
+        allow delete: if isRoomParticipant(code);
+      }
+    }
+
+    // Default deny everything outside explicitly matched collections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
