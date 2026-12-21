@@ -20,6 +20,7 @@ import { getSocket } from '../services/socket';
 import { getRoomSession } from '../utils/storage';
 import { AvatarBadge } from '../components/AvatarBadge';
 import { CinemaTicket } from '../components/CinemaTicket';
+import { LudoGame } from '../components/LudoGame';
 import { NativeModal } from '../components/NativeModal';
 
 const CinemaBackdrop = lazy(() => import('../three/CinemaBackdrop'));
@@ -38,6 +39,10 @@ export const WaitingLoungePage: React.FC = () => {
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [ticketOpen, setTicketOpen] = useState(false);
+  const [ludoOpen, setLudoOpen] = useState(false);
+  const enteredRef = useRef(false);
+  const countdownIntervalRef = useRef<number | null>(null);
+  const enterTimerRef = useRef<number | null>(null);
 
   // Real local device preview (released before navigating to Cinema room)
   const previewVideoRef = useRef<HTMLVideoElement>(null);
@@ -88,28 +93,59 @@ export const WaitingLoungePage: React.FC = () => {
     if (socket.connected) doJoin();
     socket.on('connect', doJoin);
 
-    const onState = (nextRoom: RoomSnapshot) => setRoom(nextRoom);
+    const clearCountdownTimers = () => {
+      if (countdownIntervalRef.current) {
+        window.clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
+      if (enterTimerRef.current) {
+        window.clearTimeout(enterTimerRef.current);
+        enterTimerRef.current = null;
+      }
+    };
+
+    const goToCinema = () => {
+      if (enteredRef.current) return;
+      enteredRef.current = true;
+      clearCountdownTimers();
+      playSound('enter');
+      stopLocalPreview();
+      navigate(`/room/${normalizedCode}`);
+    };
+
+    const onState = (nextRoom: RoomSnapshot) => {
+      setRoom(nextRoom);
+      // Guaranteed transition if room doc flips to 'playing'
+      if (nextRoom?.status === 'playing') {
+        goToCinema();
+      }
+    };
     const onCountdown = (payload: { seconds: number }) => {
+      if (countdownIntervalRef.current) return;
       let remaining = payload.seconds || 3;
       setCountdown(remaining);
       playSound('countdown');
-      const interval = window.setInterval(() => {
+      countdownIntervalRef.current = window.setInterval(() => {
         remaining -= 1;
         if (remaining > 0) {
           setCountdown(remaining);
           playSound('countdown');
         } else {
           setCountdown(0);
-          window.clearInterval(interval);
+          if (countdownIntervalRef.current) {
+            window.clearInterval(countdownIntervalRef.current);
+            countdownIntervalRef.current = null;
+          }
+          // Guaranteed auto-enter so the user can NEVER get stuck on "PLAY"!
+          enterTimerRef.current = window.setTimeout(() => goToCinema(), 450);
         }
-      }, 1000);
+      }, 950);
     };
-    const onCountdownCancelled = () => setCountdown(null);
-    const onEnterCinema = () => {
-      playSound('enter');
-      stopLocalPreview();
-      navigate(`/room/${normalizedCode}`);
+    const onCountdownCancelled = () => {
+      clearCountdownTimers();
+      setCountdown(null);
     };
+    const onEnterCinema = () => goToCinema();
 
     socket.on('room:state', onState);
     socket.on('room:countdown', onCountdown);
@@ -117,6 +153,7 @@ export const WaitingLoungePage: React.FC = () => {
     socket.on('room:enter_cinema', onEnterCinema);
 
     return () => {
+      clearCountdownTimers();
       socket.off('connect', doJoin);
       socket.off('room:state', onState);
       socket.off('room:countdown', onCountdown);
@@ -301,7 +338,8 @@ export const WaitingLoungePage: React.FC = () => {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#05050a]/92 backdrop-blur-xl"
+            onClick={enterSoloOrNow}
+            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#05050a]/92 backdrop-blur-xl cursor-pointer"
           >
             <p className="font-mono text-xs uppercase tracking-[0.35em] text-violet-300 mb-4">
               Dimming the lights
@@ -316,7 +354,18 @@ export const WaitingLoungePage: React.FC = () => {
             >
               {countdown === 0 ? 'PLAY' : countdown}
             </motion.div>
-            <p className="mt-6 text-sm text-zinc-400">Entering {room?.title || 'Virtual Cinema'}…</p>
+            <p className="mt-6 text-sm text-zinc-400">
+              Entering {room?.title || 'Virtual Cinema'}…
+            </p>
+            {countdown === 0 && (
+              <button
+                type="button"
+                onClick={enterSoloOrNow}
+                className="mt-5 btn-secondary !py-2 !px-5 text-xs"
+              >
+                Enter Now →
+              </button>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -341,6 +390,14 @@ export const WaitingLoungePage: React.FC = () => {
             <button type="button" onClick={copyInvite} className="btn-secondary !py-2 !px-4 text-xs">
               {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
               {copied ? 'Link Copied' : 'Copy Invite'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLudoOpen(true)}
+              className="btn-secondary !py-2 !px-3.5 text-xs border-violet-400/35 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20"
+              title="Play Ludo together while waiting!"
+            >
+              🎲 Ludo
             </button>
             <button
               type="button"
@@ -554,6 +611,19 @@ export const WaitingLoungePage: React.FC = () => {
           guestName={guest?.displayName || 'Awaiting Guest'}
         />
       </NativeModal>
+
+      {/* Live 2-player Ludo Modal */}
+      {ludoOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md p-3">
+          <LudoGame
+            socket={getSocket()}
+            myColor={me?.isHost ? 'red' : 'blue'}
+            myName={me?.displayName || prefs.displayName || 'You'}
+            partnerName={partner?.displayName || 'Partner'}
+            onClose={() => setLudoOpen(false)}
+          />
+        </div>
+      )}
     </div>
   );
 };

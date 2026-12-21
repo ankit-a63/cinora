@@ -9,24 +9,22 @@ import {
   updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { extractYouTubeId, type MediaState, type RoomSnapshot } from '@shared/index';
+import { extractYouTubeId, type MediaState, type ParticipantState, type RoomSnapshot } from '@shared/index';
 import {
   fetchFirebaseMessages,
   fetchFirebaseRoomSnapshot,
   getFirebaseAuth,
   getFirebaseDb,
   mapFbMessage,
+  mapFbParticipant,
 } from './firebaseClient';
 
 type Listener = (...args: any[]) => void;
 
 /**
- * Drop-in Socket.IO-compatible Realtime adapter backed by Cloud Firestore listeners.
- * Uses:
- *   - rooms/{code} for authoritative media playback & room status
- *   - rooms/{code}/participants for live seat presence, ready status, cam/mic flags
- *   - rooms/{code}/messages for real-time chat & system messages
- *   - rooms/{code}/events for ephemeral WebRTC signaling, screen-mirroring, typing & reactions
+ * High-speed Socket.IO-compatible Realtime adapter backed by Cloud Firestore listeners.
+ * Uses local snapshot caches (roomDataCache + participantsCache) so every onSnapshot
+ * pushes updates to the UI instantaneously with ZERO extra getDoc/getDocs round-trips!
  */
 export class FirebaseRealtimeAdapter {
   private listeners = new Map<string, Set<Listener>>();
@@ -42,6 +40,10 @@ export class FirebaseRealtimeAdapter {
   private joinedAtMs = Date.now();
   private seenEvents = new Set<string>();
   private seenMessages = new Set<string>();
+
+  // In-memory snapshot cache for instant zero-latency room:state updates
+  private roomDataCache: any = null;
+  private participantsCache: ParticipantState[] = [];
 
   get connected(): boolean {
     return this.connectedFlag;
@@ -67,6 +69,47 @@ export class FirebaseRealtimeAdapter {
         console.warn(`[firebase-rt] listener error on ${event}:`, err);
       }
     });
+  }
+
+  private buildCachedSnapshot(): RoomSnapshot | null {
+    const r = this.roomDataCache;
+    if (!r || !this.roomCode) return null;
+    const nowMs = Date.now();
+    const elapsedSec = r.isPlaying
+      ? Math.max(0, (nowMs - Number(r.lastStateAt || nowMs)) / 1000) * (Number(r.playbackRate) || 1)
+      : 0;
+
+    return {
+      code: r.code || this.roomCode,
+      title: r.title || 'Private Screening',
+      theme: r.theme || 'classic',
+      status: r.status || 'waiting',
+      createdAt: r.createdAt || new Date(nowMs).toISOString(),
+      expiresAt: r.expiresAt || new Date(nowMs + 12 * 3600_000).toISOString(),
+      movieStartedAt: r.movieStartedAt ?? null,
+      maxParticipants: 2,
+      participants: this.participantsCache,
+      media: {
+        sourceType: r.sourceType || 'none',
+        mediaUrl: r.mediaUrl ?? null,
+        mediaName: r.mediaName ?? null,
+        mediaMime: r.mediaMime ?? null,
+        mediaSize: r.mediaSize ?? null,
+        subtitleUrl: r.subtitleUrl ?? null,
+        youtubeId: r.youtubeId ?? null,
+        isPlaying: Boolean(r.isPlaying),
+        playbackTime: Number(r.playbackTime || 0) + elapsedSec,
+        playbackRate: Number(r.playbackRate || 1),
+        lastStateAt: nowMs,
+        seq: Number(r.seq || 0),
+      },
+      serverTime: nowMs,
+    };
+  }
+
+  private emitCachedState(): void {
+    const snap = this.buildCachedSnapshot();
+    if (snap) this.dispatch('room:state', snap);
   }
 
   private async emitEvent(type: string, payload: Record<string, any> = {}): Promise<void> {
@@ -122,23 +165,38 @@ export class FirebaseRealtimeAdapter {
   private subscribeRoom(code: string): void {
     this.cleanupSubscriptions();
     const db = getFirebaseDb();
-    this.joinedAtMs = Date.now() - 2000;
+    // Generous 60s skew window so minor clock differences between phone & laptop NEVER drop events!
+    this.joinedAtMs = Date.now() - 60_000;
     this.seenEvents.clear();
     this.seenMessages.clear();
 
-    // 1. Live room document listener
+    // 1. Live room document listener (zero extra reads!)
     this.unsubs.push(
-      onSnapshot(doc(db, 'rooms', code), async () => {
-        const snap = await fetchFirebaseRoomSnapshot(code);
-        if (snap) this.dispatch('room:state', snap);
+      onSnapshot(doc(db, 'rooms', code), (docSnap) => {
+        if (!docSnap.exists()) return;
+        const prevStatus = this.roomDataCache?.status;
+        const nextData = docSnap.data();
+        this.roomDataCache = nextData;
+        if (typeof nextData.seq === 'number' && nextData.seq > this.localSeq) {
+          this.localSeq = nextData.seq;
+        }
+        this.emitCachedState();
+
+        // Instant enter trigger when room status flips to 'playing'
+        if (prevStatus && prevStatus !== 'playing' && nextData.status === 'playing') {
+          this.dispatch('room:enter_cinema', { code });
+        }
       })
     );
 
-    // 2. Live participants listener
+    // 2. Live participants listener (zero extra reads!)
     this.unsubs.push(
-      onSnapshot(collection(db, 'rooms', code, 'participants'), async () => {
-        const snap = await fetchFirebaseRoomSnapshot(code);
-        if (snap) this.dispatch('room:state', snap);
+      onSnapshot(collection(db, 'rooms', code, 'participants'), (colSnap) => {
+        const list = colSnap.docs
+          .map((d) => mapFbParticipant(d.id, d.data()))
+          .sort((a, b) => a.joinedAt.localeCompare(b.joinedAt));
+        this.participantsCache = list;
+        this.emitCachedState();
       })
     );
 
@@ -158,7 +216,7 @@ export class FirebaseRealtimeAdapter {
       )
     );
 
-    // 4. Ephemeral real-time signaling & sync events
+    // 4. Ephemeral real-time signaling, sync, reactions & Ludo game events
     this.unsubs.push(
       onSnapshot(
         query(collection(db, 'rooms', code, 'events'), orderBy('createdAt', 'asc')),
@@ -177,37 +235,38 @@ export class FirebaseRealtimeAdapter {
             const senderUid = String(data.senderUid || '');
             const payload = data.payload || {};
 
-            // Echo reactions and countdown to everyone; skip self for peer-to-peer signals
             const broadcastToSelf =
               type === 'reaction:broadcast' ||
               type === 'room:countdown' ||
               type === 'room:countdown_cancelled' ||
-              type === 'room:enter_cinema';
+              type === 'room:enter_cinema' ||
+              type === 'ludo:state';
 
             if (!broadcastToSelf && senderUid === this.uid) return;
 
-            // Reconstruct plain RTCSessionDescription / RTCIceCandidate objects from JSON strings
             const decodedPayload = { ...payload };
             if (typeof decodedPayload.sdpJson === 'string') {
               try {
                 decodedPayload.sdp = JSON.parse(decodedPayload.sdpJson);
-              } catch {
-                // ignore
-              }
+              } catch {}
               delete decodedPayload.sdpJson;
             }
             if (typeof decodedPayload.candidateJson === 'string') {
               try {
                 decodedPayload.candidate = JSON.parse(decodedPayload.candidateJson);
-              } catch {
-                // ignore
-              }
+              } catch {}
               delete decodedPayload.candidateJson;
+            }
+            if (typeof decodedPayload.stateJson === 'string') {
+              try {
+                decodedPayload.state = JSON.parse(decodedPayload.stateJson);
+              } catch {}
+              delete decodedPayload.stateJson;
             }
 
             this.dispatch(type, decodedPayload);
 
-            // Best-effort cleanup of consumed ephemeral signals older than 8s or peer-specific WebRTC
+            // Auto-clean consumed peer-specific WebRTC signals to keep subcollection fast & tiny
             if (senderUid !== this.uid && type.startsWith('webrtc:')) {
               deleteDoc(doc(db, 'rooms', code, 'events', id)).catch(() => {});
             }
@@ -255,15 +314,20 @@ export class FirebaseRealtimeAdapter {
       this.roomCode = code;
       this.localSeq = snap.media.seq || 0;
       this.connectedFlag = true;
-
-      await updateDoc(doc(db, 'rooms', code, 'participants', user.uid), {
-        isOnline: true,
-        lastSeenAt: new Date().toISOString(),
-      }).catch(() => {});
+      this.participantsCache = snap.participants;
+      this.roomDataCache = {
+        ...snap,
+        ...snap.media,
+      };
 
       const messages = await fetchFirebaseMessages(code);
       this.subscribeRoom(code);
       messages.forEach((m) => this.seenMessages.add(m.id));
+
+      void updateDoc(doc(db, 'rooms', code, 'participants', user.uid), {
+        isOnline: true,
+        lastSeenAt: new Date().toISOString(),
+      }).catch(() => {});
 
       ack?.({
         ok: true,
@@ -273,19 +337,19 @@ export class FirebaseRealtimeAdapter {
         serverTime: Date.now(),
       });
 
-      await this.emitEvent('peer:joined', {
+      void this.emitEvent('peer:joined', {
         participantId: user.uid,
         displayName: me.displayName,
       });
 
+      // Fast sync heartbeat directly from memory cache (zero extra Firestore read!)
       if (me.isHost) {
-        this.heartbeatTimer = window.setInterval(async () => {
-          if (!this.roomCode) return;
-          const cur = await fetchFirebaseRoomSnapshot(this.roomCode);
+        this.heartbeatTimer = window.setInterval(() => {
+          const cur = this.buildCachedSnapshot();
           if (cur?.media.isPlaying) {
-            await this.emitEvent('media:heartbeat', { ...cur.media, serverTime: Date.now() });
+            void this.emitEvent('media:heartbeat', { ...cur.media, serverTime: Date.now() });
           }
-        }, 4000);
+        }, 3500);
       }
       return;
     }
@@ -294,11 +358,19 @@ export class FirebaseRealtimeAdapter {
 
     switch (event) {
       case 'room:ready': {
+        const nextReady = Boolean(payload?.ready);
+        // Optimistic instant local update!
+        this.participantsCache = this.participantsCache.map((p) =>
+          p.id === this.uid ? { ...p, isReady: nextReady } : p
+        );
+        this.emitCachedState();
+
         await updateDoc(doc(db, 'rooms', this.roomCode, 'participants', this.uid), {
-          isReady: Boolean(payload?.ready),
+          isReady: nextReady,
           lastSeenAt: new Date().toISOString(),
         });
-        const snap = await fetchFirebaseRoomSnapshot(this.roomCode);
+
+        const snap = this.buildCachedSnapshot();
         if (
           snap &&
           snap.status === 'waiting' &&
@@ -306,7 +378,7 @@ export class FirebaseRealtimeAdapter {
           snap.participants.every((p) => p.isReady)
         ) {
           await this.triggerCountdown();
-        } else if (!payload?.ready && snap?.status === 'countdown') {
+        } else if (!nextReady && snap?.status === 'countdown') {
           if (this.countdownTimer) {
             window.clearTimeout(this.countdownTimer);
             this.countdownTimer = null;
@@ -323,22 +395,26 @@ export class FirebaseRealtimeAdapter {
       }
 
       case 'room:enter_solo': {
+        this.dispatch('room:enter_cinema', { code: this.roomCode });
         await updateDoc(doc(db, 'rooms', this.roomCode), {
           status: 'playing',
           movieStartedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         });
-        const snap = await fetchFirebaseRoomSnapshot(this.roomCode);
-        await this.emitEvent('room:enter_cinema', { room: snap });
+        await this.emitEvent('room:enter_cinema', { code: this.roomCode });
         break;
       }
 
       case 'room:update_theme': {
+        if (this.roomDataCache) {
+          this.roomDataCache = { ...this.roomDataCache, theme: payload.theme };
+          this.emitCachedState();
+        }
         await updateDoc(doc(db, 'rooms', this.roomCode), {
           theme: payload.theme,
           updatedAt: new Date().toISOString(),
         });
-        await this.addSystemMessage(`${this.displayName} switched theater theme to ${payload.theme}.`);
+        void this.addSystemMessage(`${this.displayName} switched theater theme to ${payload.theme}.`);
         break;
       }
 
@@ -350,7 +426,7 @@ export class FirebaseRealtimeAdapter {
         }
         const nowMs = Date.now();
         this.localSeq += 1;
-        await updateDoc(doc(db, 'rooms', this.roomCode), {
+        const patch = {
           sourceType: 'youtube',
           mediaUrl: null,
           mediaName: payload?.title || `YouTube • ${ytId}`,
@@ -364,21 +440,23 @@ export class FirebaseRealtimeAdapter {
           lastStateAt: nowMs,
           seq: this.localSeq,
           updatedAt: new Date(nowMs).toISOString(),
-        });
-        const snap = await fetchFirebaseRoomSnapshot(this.roomCode);
-        if (snap) {
-          this.dispatch('media:sync', snap.media);
-          await this.emitEvent('media:sync', snap.media);
-          await this.addSystemMessage(`${this.displayName} queued a YouTube video (${ytId}).`);
-          ack?.({ ok: true, media: snap.media });
-        }
+        };
+        this.roomDataCache = { ...(this.roomDataCache || {}), ...patch };
+        this.emitCachedState();
+        const mediaSnap = this.buildCachedSnapshot()!.media;
+        this.dispatch('media:sync', mediaSnap);
+        ack?.({ ok: true, media: mediaSnap });
+
+        await updateDoc(doc(db, 'rooms', this.roomCode), patch);
+        void this.emitEvent('media:sync', mediaSnap);
+        void this.addSystemMessage(`${this.displayName} queued a YouTube video (${ytId}).`);
         break;
       }
 
       case 'room:clear_media': {
         const nowMs = Date.now();
         this.localSeq += 1;
-        await updateDoc(doc(db, 'rooms', this.roomCode), {
+        const patch = {
           sourceType: 'none',
           mediaUrl: null,
           mediaName: null,
@@ -392,19 +470,20 @@ export class FirebaseRealtimeAdapter {
           lastStateAt: nowMs,
           seq: this.localSeq,
           updatedAt: new Date(nowMs).toISOString(),
-        });
-        const snap = await fetchFirebaseRoomSnapshot(this.roomCode);
-        if (snap) {
-          this.dispatch('media:sync', snap.media);
-          await this.emitEvent('media:sync', snap.media);
-        }
+        };
+        this.roomDataCache = { ...(this.roomDataCache || {}), ...patch };
+        this.emitCachedState();
+        const mediaSnap = this.buildCachedSnapshot()!.media;
+        this.dispatch('media:sync', mediaSnap);
+        await updateDoc(doc(db, 'rooms', this.roomCode), patch);
+        void this.emitEvent('media:sync', mediaSnap);
         break;
       }
 
       case 'media:action': {
         const action = payload?.action;
         if (action === 'sync_request') {
-          const snap = await fetchFirebaseRoomSnapshot(this.roomCode);
+          const snap = this.buildCachedSnapshot() || (await fetchFirebaseRoomSnapshot(this.roomCode));
           if (snap) {
             this.dispatch('media:sync', {
               ...snap.media,
@@ -435,18 +514,17 @@ export class FirebaseRealtimeAdapter {
           if (typeof payload.playbackRate === 'number') patch.playbackRate = payload.playbackRate;
           if (typeof payload.playbackTime === 'number') patch.playbackTime = payload.playbackTime;
         }
-        await updateDoc(doc(db, 'rooms', this.roomCode), patch);
-        const snap = await fetchFirebaseRoomSnapshot(this.roomCode);
-        if (snap) {
-          const mediaPayload: MediaState & { actorId: string; actorName: string; action: string; serverTime: number } = {
-            ...snap.media,
-            actorId: this.uid,
-            actorName: this.displayName,
-            action,
-            serverTime: nowMs,
-          };
-          await this.emitEvent('media:sync', mediaPayload);
-        }
+        this.roomDataCache = { ...(this.roomDataCache || {}), ...patch };
+        const mediaSnap: MediaState & { actorId: string; actorName: string; action: string; serverTime: number } = {
+          ...(this.buildCachedSnapshot()!.media),
+          actorId: this.uid,
+          actorName: this.displayName,
+          action,
+          serverTime: nowMs,
+        };
+        // Emit peer event FIRST for lowest possible latency!
+        void this.emitEvent('media:sync', mediaSnap);
+        void updateDoc(doc(db, 'rooms', this.roomCode), patch);
         break;
       }
 
@@ -467,7 +545,7 @@ export class FirebaseRealtimeAdapter {
       }
 
       case 'chat:typing': {
-        await this.emitEvent('chat:typing', {
+        void this.emitEvent('chat:typing', {
           participantId: this.uid,
           displayName: this.displayName,
           isTyping: Boolean(payload?.isTyping),
@@ -476,19 +554,38 @@ export class FirebaseRealtimeAdapter {
       }
 
       case 'reaction:send': {
-        await this.emitEvent('reaction:broadcast', {
+        const ev = {
           id: crypto.randomUUID(),
           participantId: this.uid,
           displayName: this.displayName,
           emoji: String(payload?.emoji || '❤️').slice(0, 12),
           effect: payload?.effect || 'float',
           createdAt: Date.now(),
+        };
+        // Instant local feedback!
+        this.dispatch('reaction:broadcast', ev);
+        void this.emitEvent('reaction:broadcast', ev);
+        break;
+      }
+
+      case 'ludo:state': {
+        // Instant local apply + broadcast live to partner!
+        this.dispatch('ludo:state', { state: payload?.state, senderUid: this.uid });
+        void this.emitEvent('ludo:state', {
+          stateJson: JSON.stringify(payload?.state ?? {}),
+          senderUid: this.uid,
         });
         break;
       }
 
       case 'webrtc:media-state': {
-        await updateDoc(doc(db, 'rooms', this.roomCode, 'participants', this.uid), {
+        this.participantsCache = this.participantsCache.map((p) =>
+          p.id === this.uid
+            ? { ...p, cameraOn: Boolean(payload?.cameraOn), micOn: Boolean(payload?.micOn) }
+            : p
+        );
+        this.emitCachedState();
+        void updateDoc(doc(db, 'rooms', this.roomCode, 'participants', this.uid), {
           cameraOn: Boolean(payload?.cameraOn),
           micOn: Boolean(payload?.micOn),
           lastSeenAt: new Date().toISOString(),
@@ -497,7 +594,7 @@ export class FirebaseRealtimeAdapter {
       }
 
       case 'webrtc:ready':
-        await this.emitEvent('webrtc:peer_ready', {
+        void this.emitEvent('webrtc:peer_ready', {
           participantId: this.uid,
           displayName: this.displayName,
         });
@@ -506,31 +603,29 @@ export class FirebaseRealtimeAdapter {
       case 'webrtc:offer':
       case 'webrtc:answer': {
         const rawSdp = payload?.sdp;
-        const sdpJson = rawSdp
-          ? JSON.stringify({ type: rawSdp.type, sdp: rawSdp.sdp })
-          : '';
-        await this.emitEvent(event, { fromId: this.uid, sdpJson });
+        const sdpJson = rawSdp ? JSON.stringify({ type: rawSdp.type, sdp: rawSdp.sdp }) : '';
+        void this.emitEvent(event, { fromId: this.uid, sdpJson });
         break;
       }
       case 'webrtc:ice-candidate': {
         const cand = payload?.candidate;
         const candidateJson = cand ? JSON.stringify(cand) : '';
-        await this.emitEvent(event, { fromId: this.uid, candidateJson });
+        void this.emitEvent(event, { fromId: this.uid, candidateJson });
         break;
       }
       case 'webrtc:ice-restart':
-        await this.emitEvent(event, { fromId: this.uid });
+        void this.emitEvent(event, { fromId: this.uid });
         break;
 
       case 'webrtc:screen-state':
-        await this.emitEvent('webrtc:screen-state', {
+        void this.emitEvent('webrtc:screen-state', {
           active: Boolean(payload?.active),
           presenterId: this.uid,
           presenterName: this.displayName,
           videoTrackId: payload?.videoTrackId ?? null,
           audioTrackId: payload?.audioTrackId ?? null,
         });
-        await this.addSystemMessage(
+        void this.addSystemMessage(
           payload?.active
             ? `${this.displayName} started screen mirroring.`
             : `${this.displayName} stopped screen mirroring.`
@@ -552,21 +647,27 @@ export class FirebaseRealtimeAdapter {
   private async triggerCountdown(): Promise<void> {
     if (this.countdownTimer) return;
     const db = getFirebaseDb();
-    await updateDoc(doc(db, 'rooms', this.roomCode), { status: 'countdown' });
-    await this.emitEvent('room:countdown', { seconds: 3, startsAt: Date.now() + 3000 });
+    const code = this.roomCode;
+    // Dispatch immediately locally AND broadcast lightweight event
+    this.dispatch('room:countdown', { seconds: 3, startsAt: Date.now() + 3000 });
+    void updateDoc(doc(db, 'rooms', code), { status: 'countdown' }).catch(() => {});
+    void this.emitEvent('room:countdown', { seconds: 3, startsAt: Date.now() + 3000 });
 
     this.countdownTimer = window.setTimeout(async () => {
       this.countdownTimer = null;
-      await updateDoc(doc(db, 'rooms', this.roomCode), {
+      await updateDoc(doc(db, 'rooms', code), {
         status: 'playing',
         movieStartedAt: new Date().toISOString(),
-      });
-      const snap = await fetchFirebaseRoomSnapshot(this.roomCode);
-      await this.emitEvent('room:enter_cinema', { room: snap });
-    }, 3250);
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+      // Minimal payload — guaranteed to pass strict rules & never stall!
+      this.dispatch('room:enter_cinema', { code });
+      void this.emitEvent('room:enter_cinema', { code });
+    }, 3100);
   }
 
   notifyMediaUpdated(room: RoomSnapshot): void {
+    this.roomDataCache = { ...room, ...room.media };
     this.dispatch('room:state', room);
     this.dispatch('media:sync', room.media);
     void this.emitEvent('media:sync', room.media);

@@ -49,6 +49,7 @@ import { CinemaTicket } from '../components/CinemaTicket';
 import { CinoraLogo } from '../components/CinoraLogo';
 import { DraggableCameraWindow } from '../components/DraggableCameraWindow';
 import { FloatingReactions } from '../components/FloatingReactions';
+import { LudoGame } from '../components/LudoGame';
 import { NativeModal } from '../components/NativeModal';
 import { SessionTimer } from '../components/SessionTimer';
 import { SyncMoviePlayer } from '../components/SyncMoviePlayer';
@@ -102,6 +103,7 @@ export const VirtualCinemaPage: React.FC = () => {
   );
   const [inviteOpen, setInviteOpen] = useState(false);
   const [leaveOpen, setLeaveOpen] = useState(false);
+  const [ludoOpen, setLudoOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
   // Chat composer
@@ -477,6 +479,20 @@ export const VirtualCinemaPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setLudoOpen((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              ludoOpen
+                ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                : 'border-white/12 bg-white/[0.06] text-zinc-100 hover:bg-white/12'
+            }`}
+            title="Play live 2-player Ludo together with dice sounds!"
+          >
+            <span>🎲</span>
+            <span className="hidden sm:inline">Ludo</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setInviteOpen(true)}
@@ -1120,6 +1136,27 @@ export const VirtualCinemaPage: React.FC = () => {
           )}
         </AnimatePresence>
       </main>
+
+      {/* Live 2-Player Ludo Overlay (stays connected to voice/cam/chat while playing!) */}
+      <AnimatePresence>
+        {ludoOpen && (
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.96 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-3 overflow-y-auto"
+          >
+            <LudoGame
+              socket={socket}
+              myColor={me?.isHost ? 'red' : 'blue'}
+              myName={me?.displayName || prefs.displayName || 'You'}
+              partnerName={partner?.displayName || 'Partner'}
+              onClose={() => setLudoOpen(false)}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Invite & Ticket Modal */}
       <NativeModal open={inviteOpen} onClose={() => setInviteOpen(false)} title="Invite Your Partner">

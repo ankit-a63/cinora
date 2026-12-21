@@ -411,6 +411,13 @@ export function registerSocketHandlers(io: SocketIOServer): void {
       });
     });
 
+    // Real-time 2-player Ludo game state sync
+    socket.on('ludo:state', (payload: unknown) => {
+      const meta = socketMeta.get(socket.id);
+      if (!meta) return;
+      io.to(meta.roomCode).emit('ludo:state', payload);
+    });
+
     // Emoji reactions, virtual popcorn, confetti
     socket.on('reaction:send', (payload: unknown) => {
       const meta = socketMeta.get(socket.id);

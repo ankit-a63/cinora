@@ -124,6 +124,7 @@ export class SupabaseRealtimeAdapter {
       'chat:message',
       'chat:typing',
       'reaction:broadcast',
+      'ludo:state',
       'peer:joined',
       'peer:left',
       'peer:disconnected',
@@ -479,6 +480,12 @@ export class SupabaseRealtimeAdapter {
         };
         this.dispatch('reaction:broadcast', ev);
         this.broadcast('reaction:broadcast', ev);
+        break;
+      }
+
+      case 'ludo:state': {
+        this.dispatch('ludo:state', payload);
+        this.broadcast('ludo:state', payload);
         break;
       }
 
