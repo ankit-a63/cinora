@@ -104,6 +104,7 @@ const SyncMoviePlayerInner: React.FC<SyncMoviePlayerProps> = ({
 
   const suppressUntilRef = useRef<number>(0);
   const lastSeqRef = useRef<number>(-1);
+  const pendingRemoteSyncRef = useRef<(MediaState & { serverTime?: number; actorName?: string; action?: string }) | null>(null);
   const hideControlsTimer = useRef<number | null>(null);
   const isSeekingRef = useRef(false);
 
@@ -197,17 +198,21 @@ const SyncMoviePlayerInner: React.FC<SyncMoviePlayerProps> = ({
           video.pause();
           setIsPlaying(false);
         }
+      } else if (media.sourceType === 'youtube' && !ytPlayerRef.current?.getCurrentTime) {
+        // Player still loading — queue sync and execute the moment onReady fires!
+        pendingRemoteSyncRef.current = incoming;
+        return;
       } else if (media.sourceType === 'youtube' && ytPlayerRef.current?.getCurrentTime) {
         const player = ytPlayerRef.current;
         const nowTime = Number(player.getCurrentTime()) || 0;
         const delta = targetTime - nowTime;
         setDriftMs(Math.round(delta * 1000));
 
-        if (isHeartbeat && Math.abs(delta) < 1.2) return;
+        if (isHeartbeat && Math.abs(delta) < 0.9) return;
 
         suppress(650);
         try {
-          if (Math.abs(delta) > 0.85 || incoming.action === 'seek') {
+          if (Math.abs(delta) > 0.7 || incoming.action === 'seek') {
             player.seekTo(Math.max(0, targetTime), true);
           }
           if (incoming.playbackRate && player.setPlaybackRate) {
@@ -222,7 +227,7 @@ const SyncMoviePlayerInner: React.FC<SyncMoviePlayerProps> = ({
             setIsPlaying(false);
           }
         } catch {
-          // player initializing
+          pendingRemoteSyncRef.current = incoming;
         }
       }
 
@@ -240,6 +245,14 @@ const SyncMoviePlayerInner: React.FC<SyncMoviePlayerProps> = ({
     },
     [media.sourceType, isMirrorActive, estimateTargetTime, onSyncNotice]
   );
+
+  // Fallback: also react directly when authoritative room media.seq advances via Firestore/prop
+  useEffect(() => {
+    if (isMirrorActive || media.sourceType === 'none') return;
+    if (media.seq > lastSeqRef.current) {
+      applyRemoteState(media, false);
+    }
+  }, [media, isMirrorActive, applyRemoteState]);
 
   useEffect(() => {
     if (!socket) return;
@@ -289,6 +302,7 @@ const SyncMoviePlayerInner: React.FC<SyncMoviePlayerProps> = ({
         playerVars: {
           autoplay: 0,
           controls: 0,
+          disablekb: 1,
           modestbranding: 1,
           rel: 0,
           playsinline: 1,
@@ -302,7 +316,13 @@ const SyncMoviePlayerInner: React.FC<SyncMoviePlayerProps> = ({
             setDuration(Number(e.target.getDuration()) || 0);
             e.target.setVolume(Math.round(volume * 100));
             if (muted) e.target.mute();
-            emitAction('sync_request');
+            if (pendingRemoteSyncRef.current) {
+              const queued = pendingRemoteSyncRef.current;
+              pendingRemoteSyncRef.current = null;
+              applyRemoteState(queued, false);
+            } else {
+              emitAction('sync_request');
+            }
           },
           onStateChange: (e: any) => {
             if (cancelled) return;

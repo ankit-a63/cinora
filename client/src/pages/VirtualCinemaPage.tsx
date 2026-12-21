@@ -255,6 +255,20 @@ export const VirtualCinemaPage: React.FC = () => {
     preferredAudioDeviceId: prefs.preferredAudioDeviceId,
   });
 
+  // Dedicated always-mounted remote audio element so partner voice ALWAYS plays even with camera off
+  const remoteAudioRef = useRef<HTMLAudioElement>(null);
+  useEffect(() => {
+    const el = remoteAudioRef.current;
+    if (!el) return;
+    const stream = webrtc.remoteStream;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    if (stream && stream.getAudioTracks().length > 0) {
+      el.play().catch(() => {});
+    }
+  }, [webrtc.remoteStream]);
+
   const screenMirrorProps = useMemo(
     () => ({
       isSharingLocal: webrtc.isSharingLocal,
@@ -454,6 +468,9 @@ export const VirtualCinemaPage: React.FC = () => {
 
       {/* Floating emoji reactions + virtual popcorn + confetti */}
       <FloatingReactions reactions={reactions} />
+
+      {/* Always-on remote partner voice stream (works even when camera is off or hidden!) */}
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
       {/* Top Cinema HUD */}
       <header className="relative z-30 shrink-0 flex items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-white/[0.08] bg-black/65 backdrop-blur-xl">

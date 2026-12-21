@@ -170,16 +170,33 @@ export class FirebaseRealtimeAdapter {
     this.seenEvents.clear();
     this.seenMessages.clear();
 
-    // 1. Live room document listener (zero extra reads!)
+    // 1. Live room document listener (zero extra reads + guaranteed media:sync bridge!)
     this.unsubs.push(
       onSnapshot(doc(db, 'rooms', code), (docSnap) => {
         if (!docSnap.exists()) return;
         const prevStatus = this.roomDataCache?.status;
+        const prevSeq = Number(this.roomDataCache?.seq ?? -1);
         const nextData = docSnap.data();
+        const nextSeq = Number(nextData.seq ?? 0);
         this.roomDataCache = nextData;
-        if (typeof nextData.seq === 'number' && nextData.seq > this.localSeq) {
-          this.localSeq = nextData.seq;
+
+        // If another participant updated playback (higher seq than our last local emit),
+        // IMMEDIATELY fire media:sync so YouTube/MP4 play/pause/seek NEVER misses a beat!
+        if (nextSeq > prevSeq && nextSeq > this.localSeq) {
+          this.localSeq = nextSeq;
+          const snap = this.buildCachedSnapshot();
+          if (snap) {
+            this.dispatch('media:sync', {
+              ...snap.media,
+              actorId: 'remote',
+              action: snap.media.isPlaying ? 'play' : 'pause',
+              serverTime: Date.now(),
+            });
+          }
+        } else if (nextSeq > this.localSeq) {
+          this.localSeq = nextSeq;
         }
+
         this.emitCachedState();
 
         // Instant enter trigger when room status flips to 'playing'

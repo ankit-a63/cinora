@@ -127,12 +127,13 @@ export const DraggableCameraWindow: React.FC<DraggableCameraWindowProps> = ({
           : { aspectRatio: '16 / 10' }
       }
     >
-      {/* Real WebRTC video feed */}
+      {/* Real WebRTC HD video feed (remote voice plays via dedicated always-on <audio> element) */}
       <video
         ref={videoRef}
         autoPlay
         playsInline
-        muted={isLocal}
+        muted
+        onLoadedMetadata={(e) => e.currentTarget.play().catch(() => {})}
         className={`h-full w-full object-cover transition-opacity duration-300 ${
           isLocal ? '-scale-x-100' : ''
         } ${hasLiveVideo ? 'opacity-100' : 'opacity-0'}`}
